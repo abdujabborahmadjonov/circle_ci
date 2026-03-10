@@ -1,0 +1,15 @@
+{
+  "dataset_path": "/Users/abdujabborahmadjonov143gmail.com/Downloads/test_set",
+  "image_size": 150,
+  "batch_size": 32,
+  "validation_split": 0.15,
+  "test_split": 0.1,
+  "stats": {
+    "total_images": 2000,
+    "train": 1500,
+    "validation": 300,
+    "test": 200,
+    "errors": 0
+  },
+  "output_dir": "data/processed"
+}

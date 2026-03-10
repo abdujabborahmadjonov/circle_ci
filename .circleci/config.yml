@@ -1,0 +1,229 @@
+# =============================================================================
+# CircleCI Configuration for ML Pipeline
+# =============================================================================
+# This pipeline automates the full ML workflow:
+#   1. preprocess-data  — Download and prepare training data
+#   2. train-model      — Train the CNN model
+#   3. evaluate-model   — Evaluate model and generate report
+#   4. deploy-model     — Export model for serving (main branch only)
+#
+# The pipeline runs on every push. Deployment is gated by:
+#   - Branch filter (main only)
+#   - Evaluation threshold (MIN_ACCURACY)
+# =============================================================================
+
+version: 2.1
+
+# ---------------------------------------------------------------------------
+# Orbs — Reusable CircleCI configuration packages
+# ---------------------------------------------------------------------------
+orbs:
+  python: circleci/python@2.1.1
+
+# ---------------------------------------------------------------------------
+# Executors — Define the execution environment
+# ---------------------------------------------------------------------------
+executors:
+  ml-executor:
+    docker:
+      - image: cimg/python:3.11
+    resource_class: large
+    working_directory: ~/project
+    environment:
+      EPOCHS: "10"
+      BATCH_SIZE: "32"
+      IMAGE_SIZE: "150"
+      LEARNING_RATE: "0.001"
+      MIN_ACCURACY: "0.75"
+      TF_CPP_MIN_LOG_LEVEL: "2"  # Suppress TF info logs
+
+# ---------------------------------------------------------------------------
+# Commands — Reusable steps
+# ---------------------------------------------------------------------------
+commands:
+  install-dependencies:
+    description: "Install Python dependencies"
+    steps:
+      - checkout
+      - restore_cache:
+          keys:
+            - pip-deps-v1-{{ checksum "requirements.txt" }}
+            - pip-deps-v1-
+      - run:
+          name: Install dependencies
+          command: |
+            python -m venv venv
+            . venv/bin/activate
+            pip install --upgrade pip
+            pip install -r requirements.txt
+      - save_cache:
+          key: pip-deps-v1-{{ checksum "requirements.txt" }}
+          paths:
+            - ./venv
+
+  activate-venv:
+    description: "Activate the Python virtual environment"
+    steps:
+      - run:
+          name: Activate venv
+          command: echo 'source ~/project/venv/bin/activate' >> "$BASH_ENV"
+
+# ---------------------------------------------------------------------------
+# Jobs — Individual pipeline stages
+# ---------------------------------------------------------------------------
+jobs:
+  # -------------------------------------------------------------------------
+  # Stage 1: Data Preprocessing
+  # -------------------------------------------------------------------------
+  preprocess-data:
+    executor: ml-executor
+    steps:
+      - install-dependencies
+      - activate-venv
+      - run:
+          name: "Stage 1 — Preprocess Data"
+          command: python ml/preprocess.py
+          no_output_timeout: 15m
+      - persist_to_workspace:
+          root: .
+          paths:
+            - data/
+            - venv/
+      - store_artifacts:
+          path: data/preprocessing_metadata.json
+          destination: reports/preprocessing_metadata.json
+
+  # -------------------------------------------------------------------------
+  # Stage 2: Model Training
+  # -------------------------------------------------------------------------
+  train-model:
+    executor: ml-executor
+    steps:
+      - checkout
+      - attach_workspace:
+          at: .
+      - activate-venv
+      - run:
+          name: "Stage 2 — Train Model"
+          command: python ml/train.py
+          no_output_timeout: 30m
+      - persist_to_workspace:
+          root: .
+          paths:
+            - models/
+      - store_artifacts:
+          path: models/training_history.json
+          destination: reports/training_history.json
+
+  # -------------------------------------------------------------------------
+  # Stage 3: Model Evaluation
+  # -------------------------------------------------------------------------
+  evaluate-model:
+    executor: ml-executor
+    steps:
+      - checkout
+      - attach_workspace:
+          at: .
+      - activate-venv
+      - run:
+          name: "Stage 3 — Evaluate Model"
+          command: python ml/evaluate.py
+      - persist_to_workspace:
+          root: .
+          paths:
+            - models/evaluation_report.json
+            - models/plots/
+      - store_artifacts:
+          path: models/evaluation_report.json
+          destination: reports/evaluation_report.json
+      - store_artifacts:
+          path: models/plots/
+          destination: reports/plots/
+
+  # -------------------------------------------------------------------------
+  # Stage 4: Deploy Model
+  # -------------------------------------------------------------------------
+  deploy-model:
+    executor: ml-executor
+    steps:
+      - checkout
+      - attach_workspace:
+          at: .
+      - activate-venv
+      - run:
+          name: "Stage 4 — Export Model for Serving"
+          command: python ml/serve.py
+      - store_artifacts:
+          path: models/deployment_metadata.json
+          destination: reports/deployment_metadata.json
+      - store_artifacts:
+          path: models/serving/
+          destination: model-export/
+
+  # -------------------------------------------------------------------------
+  # Unit Tests
+  # -------------------------------------------------------------------------
+  run-tests:
+    executor: ml-executor
+    steps:
+      - install-dependencies
+      - activate-venv
+      - run:
+          name: "Run Unit Tests"
+          command: |
+            python -m pytest tests/ -v --tb=short --junitxml=test-results/results.xml
+      - store_test_results:
+          path: test-results
+      - store_artifacts:
+          path: test-results
+          destination: test-results
+
+# ---------------------------------------------------------------------------
+# Workflows — Define the pipeline execution order
+# ---------------------------------------------------------------------------
+workflows:
+  version: 2
+
+  # Main ML pipeline — triggered on every push
+  ml-pipeline:
+    jobs:
+      - run-tests
+
+      - preprocess-data:
+          requires:
+            - run-tests
+
+      - train-model:
+          requires:
+            - preprocess-data
+
+      - evaluate-model:
+          requires:
+            - train-model
+
+      - deploy-model:
+          requires:
+            - evaluate-model
+          filters:
+            branches:
+              only: main  # Only deploy from the main branch
+
+  # Scheduled retraining — runs weekly to retrain on fresh data
+  scheduled-retrain:
+    triggers:
+      - schedule:
+          cron: "0 2 * * 0"  # Every Sunday at 2:00 AM UTC
+          filters:
+            branches:
+              only: main
+    jobs:
+      - preprocess-data
+      - train-model:
+          requires:
+            - preprocess-data
+      - evaluate-model:
+          requires:
+            - train-model
+      - deploy-model:
+          requires:
+            - evaluate-model
